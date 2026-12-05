@@ -11,6 +11,25 @@ from sic import FONT
 SIZE, WEIGHT, SS = 51.25, 400, 8
 
 
+def guifan_chars(level):
+    """通用规范汉字表 level 1 (3,500) or level 2 (3,000), from charsets/level-N.txt."""
+    from sic import ROOT
+    text = (ROOT / "charsets" / f"level-{level}.txt").read_text(encoding="utf-8")
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def bank_chars():
+    """Guifan level 1, then level 2, then remaining GB2312; returns (chars, level) with level 1/2/3."""
+    chars, levels, seen = [], [], set()
+    for level, group in ((1, guifan_chars(1)), (2, guifan_chars(2)), (3, gb2312_chars())):
+        for c in group:
+            if c not in seen:
+                seen.add(c)
+                chars.append(c)
+                levels.append(level)
+    return chars, levels
+
+
 def gb2312_chars():
     """All 6,763 GB2312 hanzi (level 1 + level 2)."""
     chars = []
