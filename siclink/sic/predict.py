@@ -12,23 +12,12 @@ import zipfile
 
 import numpy as np
 from PIL import Image
-from scipy.optimize import linear_sum_assignment
-
-from sic import ROOT
+from sic import ARTIFACTS, ROOT
 from sic.data import load_blocks, sample_counts
-from sic.validate import BIN_MS, Glyphs
+from sic.validate import BIN_MS, Glyphs, decide
 
 ADAPTER = ROOT / "raw/unz/kaggle_submission_adapter/kaggle_submission_adapter/convert_to_kaggle.py"
 COUNTS = {"task1": 2720, "task2": 5496, "task3": 21984}
-
-
-def choose(S, assign):
-    if not assign:
-        return S.argmax(1)
-    r, c = linear_sum_assignment(-S)
-    out = np.empty(len(S), int)
-    out[r] = c
-    return out
 
 
 def main():
@@ -37,7 +26,11 @@ def main():
     ap.add_argument("--model", default="ridge", choices=sorted(models.REGISTRY))
     ap.add_argument("--out", required=True)
     ap.add_argument("--assign", action="store_true", help="one-to-one matching within each test block")
+    ap.add_argument("--mbr", choices=["assign", "argmax"], default=None)
+    ap.add_argument("--mbr-beta", type=float, default=0.25)
+    ap.add_argument("--mbr-tasks", default="task2,task3", help="tasks that use MBR decoding")
     args = ap.parse_args()
+    sim = np.load(ARTIFACTS / "ocf_sim.npy") if args.mbr else None
 
     out = ROOT / args.out
     out.mkdir(parents=True, exist_ok=False)
@@ -59,7 +52,8 @@ def main():
             for b in [b for b in tblocks if b["mouse"] == mouse]:
                 Xt = sample_counts(b)
                 st = np.full(len(Xt), f"{task}:{b['session']}")   # normalise each test block on its own
-                pred = cand[choose(model.score(Xt, st, cand), args.assign)]
+                mbr = args.mbr if task in args.mbr_tasks.split(",") else None
+                pred = cand[decide(model.score(Xt, st, cand), st, cand, args.assign, mbr, sim, args.mbr_beta)]
                 (out / task).mkdir(exist_ok=True)
                 for sid, k in zip(b["sample_ids"], pred):
                     img = (glyphs.submit_image(k) * 255).astype(np.uint8)

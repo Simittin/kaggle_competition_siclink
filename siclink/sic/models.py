@@ -4,6 +4,7 @@ X: (n, n_units, n_bins) spike counts (trial-averaged per sample); y / cand: bank
 """
 import numpy as np
 from scipy.ndimage import gaussian_filter
+from scipy.optimize import linear_sum_assignment
 from sklearn.decomposition import PCA
 from sklearn.linear_model import Ridge
 
@@ -96,6 +97,13 @@ def glyph_features(images):
     return np.concatenate(fs, 1)
 
 
+def _hungarian(S):
+    r, c = linear_sum_assignment(-S)
+    out = np.empty(len(S), int)
+    out[r] = c
+    return out
+
+
 def gain_ll(counts, rate, w):
     """Poisson log-likelihood with the overall gain maximised out (scale-free in counts)."""
     rate = np.maximum(rate, 0.01)
@@ -182,6 +190,38 @@ class Encoding:
             base[seen] = (1 - self.emp_w) * base[seen] + self.emp_w * self.pool_emp[pos[seen]]
         gain = np.clip((F_block.mean(0) + 1e-3) / (base.mean(0) + 1e-3), 0.25, 4)
         return base * gain, np.mean([self.w[s] for s in self.sessions], 0)
+
+    def joint_assign(self, X, sess, cand, beta=0.2, sweeps=20):
+        """Task 1: every session block shows the same chars once each -> refine all blocks jointly.
+
+        A block's template for candidate c is mixed with the responses that the other blocks currently
+        assign to c (rescaled to this block's mean rate), then re-assigned one-to-one. Returns the
+        candidate position for every row of X.
+        """
+        F = window_counts(X)
+        keys = list(np.unique(sess))
+        rows = [np.flatnonzero(sess == k) for k in keys]
+        C = [F[r] for r in rows]
+        RW = [self._rates(cand, k.split(":")[-1], c) for k, c in zip(keys, C)]
+        A = [_hungarian(gain_ll(c, rate, w)) for c, (rate, w) in zip(C, RW)]
+        for _ in range(sweeps if beta else 0):
+            changed = 0
+            for i, (c_i, (rate, w)) in enumerate(zip(C, RW)):
+                e = np.zeros_like(rate)
+                for j, c_j in enumerate(C):
+                    if j != i:
+                        tmp = np.zeros_like(rate)
+                        tmp[A[j]] = c_j * (c_i.mean(0) + 1e-3) / (c_j.mean(0) + 1e-3)
+                        e += tmp
+                a = _hungarian(gain_ll(c_i, (1 - beta) * rate + beta * e / (len(C) - 1), w))
+                changed += (a != A[i]).sum()
+                A[i] = a
+            if changed == 0:
+                break
+        out = np.empty(len(X), int)
+        for r, a in zip(rows, A):
+            out[r] = a
+        return out
 
     def score(self, X, sess, cand):
         F = window_counts(X)

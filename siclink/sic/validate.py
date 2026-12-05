@@ -95,23 +95,70 @@ def make_splits(glyphs, seed=0):
         yield sp
 
 
-def evaluate(model_factory, glyphs, n_ocf=0, assign=False, seed=0):
+def _rz(S):
+    return (S - S.mean(1, keepdims=True)) / np.maximum(S.std(1, keepdims=True), 1e-6)
+
+
+def sinkhorn(S, temperature=0.5, iters=20):
+    """Row-z-scored scores -> approx. posterior that respects 'each char once per block'."""
+    L = _rz(S) / temperature
+    L -= L.max(1, keepdims=True)
+    for _ in range(iters):
+        L -= np.logaddexp.reduce(L, axis=1, keepdims=True)
+        L -= np.logaddexp.reduce(L, axis=0, keepdims=True)
+    L -= np.logaddexp.reduce(L, axis=1, keepdims=True)
+    return np.exp(L)
+
+
+def decide(S, sess, cand, assign=False, mbr=None, sim=None, beta=0.25, temperature=0.5):
+    """Candidate position per row. Decisions are made per session block.
+
+    mbr=None      : argmax / Hungarian on raw scores
+    mbr='assign'  : Hungarian on rz(S) + beta * rz(expected OCF)
+    mbr='argmax'  : per-sample argmax of expected OCF under the Sinkhorn posterior (repeats allowed)
+    """
+    out = np.empty(len(S), int)
+    sim_cc = None if sim is None else sim[np.ix_(cand, cand)]      # [submitted, true]
+    for s in np.unique(sess):
+        rows = np.flatnonzero(sess == s)
+        Sb = S[rows]
+        if mbr:
+            E = sinkhorn(Sb, temperature) @ sim_cc.T                  # E[i, c] = sum_k p(k|i) OCF(c, k)
+            if mbr == "argmax":
+                out[rows] = E.argmax(1)
+                continue
+            Sb = _rz(Sb) + beta * _rz(E)
+        if assign or mbr == "assign":
+            r, c = linear_sum_assignment(-Sb)
+            out[rows[r]] = c
+        else:
+            out[rows] = Sb.argmax(1)
+    return out
+
+
+def evaluate(model_factory, glyphs, n_ocf=0, assign=False, seed=0, tasks=("task1", "task2", "task3"),
+             joint_beta=0.0, mbr=None, mbr_beta=0.25, sim=None, cache=None):
     from src.ocf.score import score as ocf
     rng = np.random.default_rng(seed)
     results = {}
     for sp in make_splits(glyphs, seed):
+        if sp["task"] not in tasks:
+            continue
         t0 = time.time()
-        model = model_factory()
-        model.fit(sp["Xtr"], sp["ytr"], sp["str"])
-        S = model.score(sp["Xte"], sp["ste"], sp["cand"])          # (n_test, n_cand)
-        if assign:  # each character appears at most once per session -> one-to-one matching
-            pred_pos = np.empty(len(S), int)
-            for s in np.unique(sp["ste"]):
-                rows = np.flatnonzero(sp["ste"] == s)
-                r, c = linear_sum_assignment(-S[rows])
-                pred_pos[rows[r]] = c
+        key = f"{sp['task']}_{sp['mouse']}"
+        model = None
+        if cache and key in cache:                                  # reuse scores, skip fitting
+            S = cache[key]
         else:
-            pred_pos = S.argmax(1)
+            model = model_factory()
+            model.fit(sp["Xtr"], sp["ytr"], sp["str"])
+            S = model.score(sp["Xte"], sp["ste"], sp["cand"])      # (n_test, n_cand)
+            if cache is not None:
+                cache[key] = S
+        if sp["task"] == "task1" and joint_beta and model is not None and hasattr(model, "joint_assign"):
+            pred_pos = model.joint_assign(sp["Xte"], sp["ste"], sp["cand"], beta=joint_beta)
+        else:  # each character appears at most once per session -> one-to-one matching / MBR
+            pred_pos = decide(S, sp["ste"], sp["cand"], assign, mbr, sim, mbr_beta)
         pred = sp["cand"][pred_pos]
         col = {int(c): i for i, c in enumerate(sp["cand"])}
         true_score = S[np.arange(len(S)), [col[int(y)] for y in sp["yte"]]]
@@ -121,14 +168,16 @@ def evaluate(model_factory, glyphs, n_ocf=0, assign=False, seed=0):
             idx = rng.choice(len(pred), min(n_ocf, len(pred)), replace=False)
             P = np.stack([glyphs.submit_image(pred[i]) for i in idx])
             T = np.stack([glyphs.pictures[glyphs.picture_of[int(sp["yte"][i])]] >= 128 for i in idx])
-            r["ocf"] = ocf(P, T).mean()
+            import torch
+            dev = "cuda:0" if torch.cuda.is_available() else "cpu"
+            r["ocf"] = ocf(P, T, device=dev, batch_size=256).mean()
         results[(sp["task"], sp["mouse"])] = r
         print(f"{sp['task']} {sp['mouse']}: n={r['n']:5d} acc={r['acc']:.3f} top5={r['top5']:.3f}"
               + (f" OCF={r['ocf']:.1f}" if n_ocf else "") + f"  ({time.time() - t0:.0f}s)", flush=True)
 
     # Task score = mean over all its test images; mice weighted by sample count (as on Kaggle).
     final = []
-    for task in ("task1", "task2", "task3"):
+    for task in tasks:
         rs = [results[(task, m)] for m in ("mice1", "mice2")]
         n = sum(r["n"] for r in rs)
         acc = sum(r["acc"] * r["n"] for r in rs) / n
@@ -147,9 +196,24 @@ def main():
     ap.add_argument("--model", default="ridge", choices=sorted(models.REGISTRY))
     ap.add_argument("--ocf", type=int, default=0, help="OCF subsample size per task/mouse (0 = skip)")
     ap.add_argument("--assign", action="store_true", help="one-to-one matching per session")
+    ap.add_argument("--tasks", default="task1,task2,task3")
+    ap.add_argument("--joint", type=float, default=0.0, help="task1 cross-session refinement weight (0 = off)")
+    ap.add_argument("--mbr", choices=["assign", "argmax"], default=None)
+    ap.add_argument("--mbr-beta", type=float, default=0.25)
+    ap.add_argument("--cache", action="store_true", help="cache/reuse score matrices (model changes: delete file)")
+    ap.add_argument("--params", default="", help="model kwargs, e.g. lam=0.5,emp_w=0.4")
     args = ap.parse_args()
+    kw = {k: float(v) for k, v in (p.split("=") for p in args.params.split(",") if p)}
     glyphs = Glyphs()
-    evaluate(lambda: models.REGISTRY[args.model](glyphs), glyphs, args.ocf, args.assign)
+    sim = np.load(ARTIFACTS / "ocf_sim.npy") if args.mbr else None
+    cache_path = ARTIFACTS / f"valscores_{args.model}.npz"
+    cache = dict(np.load(cache_path)) if args.cache and cache_path.exists() else ({} if args.cache else None)
+    n_cached = len(cache or {})
+    evaluate(lambda: models.REGISTRY[args.model](glyphs, **kw), glyphs, args.ocf, args.assign,
+             tasks=tuple(args.tasks.split(",")), joint_beta=args.joint,
+             mbr=args.mbr, mbr_beta=args.mbr_beta, sim=sim, cache=cache)
+    if cache is not None and len(cache) > n_cached:
+        np.savez(cache_path, **cache)
 
 
 if __name__ == "__main__":
