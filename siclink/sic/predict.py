@@ -29,8 +29,10 @@ def main():
     ap.add_argument("--mbr", choices=["assign", "argmax"], default=None)
     ap.add_argument("--mbr-beta", type=float, default=0.25)
     ap.add_argument("--mbr-tasks", default="task2,task3", help="tasks that use MBR decoding")
+    ap.add_argument("--params", default="", help="model kwargs, e.g. enc=1,nn=1,u_wht=0.5")
     args = ap.parse_args()
-    sim = np.load(ARTIFACTS / "ocf_sim.npy") if args.mbr else None
+    kw = {k: float(v) for k, v in (p.split("=") for p in args.params.split(",") if p)}
+    sim =np.load(ARTIFACTS / "ocf_sim.npy") if args.mbr else None
 
     out = ROOT / args.out
     out.mkdir(parents=True, exist_ok=False)
@@ -45,7 +47,7 @@ def main():
         X = np.concatenate([sample_counts(b) for b in blocks])
         y = np.concatenate([seen[b["target"]] for b in blocks])
         s = np.concatenate([np.full(len(b["target"]), b["session"]) for b in blocks])
-        model = models.REGISTRY[args.model](glyphs)
+        model = models.REGISTRY[args.model](glyphs, **kw)
         model.fit(X, y, s)
         for task, tblocks in tests.items():
             cand = glyphs.unseen if task == "task1" else seen

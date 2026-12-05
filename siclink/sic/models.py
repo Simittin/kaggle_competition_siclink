@@ -111,8 +111,11 @@ def gain_ll(counts, rate, w):
 
 
 class Encoding:
-    def __init__(self, glyphs, lam=1.0, emp_w=0.25, rel_power=0.5):
+    def __init__(self, glyphs, lam=1.0, emp_w=0.0, rel_power=0.5, emp_w_new=0.25, rel_power_new=1.0):
+        """emp_w / rel_power: known session (tasks 1, 3); *_new: unseen recording day (task 2).
+        Defaults from the one-at-a-time sweep of 2026-12-06."""
         self.g, self.lam, self.emp_w, self.rel_power = glyphs, lam, emp_w, rel_power
+        self.emp_w_new, self.rel_power_new = emp_w_new, rel_power_new
         self._feat = {}
 
     def _glyph_feats(self, idx):
@@ -130,11 +133,10 @@ class Encoding:
         m = Y.mean(0)
         return self.Kinv @ (Y - m), m
 
-    def fit(self, X, y, sess):
-        F = window_counts(X)
-        self.classes = np.unique(y)
-        col = np.searchsorted(self.classes, y)
-        G = self._glyph_feats(self.classes)
+    def setup_kernel(self, classes):
+        """RBF kernel ridge over the glyph latents of the training classes. Returns the kernel."""
+        self.classes = classes
+        G = self._glyph_feats(classes)
         self.mu, self.sd = G.mean(0), G.std(0) + 1e-6
         G = (G - self.mu) / self.sd
         d2 = (G ** 2).sum(1)[:, None] + (G ** 2).sum(1)[None] - 2 * G @ G.T
@@ -142,9 +144,21 @@ class Encoding:
         self.G = G
         K = np.exp(-self.gamma * d2)
         self.Kinv = np.linalg.inv(K + self.lam * np.eye(len(K)))
+        return K
+
+    def krr_predict(self, Y, cand):
+        """Fit KRR glyph latent -> Y (rows = self.classes) and predict rows for cand."""
+        a, m = self._krr(Y)
+        Gc = (self._glyph_feats(cand) - self.mu) / self.sd
+        return self._kernel(Gc, self.G) @ a + m
+
+    def fit(self, X, y, sess):
+        F = window_counts(X)
+        col = np.searchsorted(np.unique(y), y)
+        K = self.setup_kernel(np.unique(y))
 
         self.sessions = np.unique(sess)
-        self.emp, self.gain, self.fit_s, self.w = {}, {}, {}, {}
+        self.emp, self.gain, self.fit_s, self.r = {}, {}, {}, {}
         rng = np.random.default_rng(1)
         half = rng.permutation(len(self.classes))
         HA, HB = half[: len(half) // 2], half[len(half) // 2:]
@@ -165,8 +179,7 @@ class Encoding:
             o = single[HB]
             pc, oc = p - p.mean(0), o - o.mean(0)
             r = (pc * oc).sum(0) / np.sqrt((pc ** 2).sum(0) * (oc ** 2).sum(0) + 1e-12)
-            r = np.maximum(np.nan_to_num(r), 0) ** self.rel_power
-            self.w[s] = r / max(r.mean(), 1e-12)
+            self.r[s] = np.maximum(np.nan_to_num(r), 0)
         self.pool_emp = np.mean([self.emp[s] / np.maximum(self.gain[s], 1e-3) for s in self.sessions], 0)
         self.fit_pool = self._krr(self.pool_emp)
 
@@ -183,13 +196,18 @@ class Encoding:
             rate = 0.5 * (Kc @ a + m) + 0.5 * pool * self.gain[s]
             if self.emp_w:
                 rate[seen] = (1 - self.emp_w) * rate[seen] + self.emp_w * self.emp[s][pos[seen]]
-            return rate, self.w[s]
+            return rate, self._weights(self.r[s], self.rel_power)
         # new day: pooled template, rescaled per feature to the block's own mean rate
         base = pool.copy()
-        if self.emp_w:
-            base[seen] = (1 - self.emp_w) * base[seen] + self.emp_w * self.pool_emp[pos[seen]]
+        if self.emp_w_new:
+            base[seen] = (1 - self.emp_w_new) * base[seen] + self.emp_w_new * self.pool_emp[pos[seen]]
         gain = np.clip((F_block.mean(0) + 1e-3) / (base.mean(0) + 1e-3), 0.25, 4)
-        return base * gain, np.mean([self.w[s] for s in self.sessions], 0)
+        return base * gain, np.mean([self._weights(self.r[s], self.rel_power_new) for s in self.sessions], 0)
+
+    @staticmethod
+    def _weights(r, power):
+        w = r ** power
+        return w / max(w.mean(), 1e-12)
 
     def joint_assign(self, X, sess, cand, beta=0.2, sweeps=20):
         """Task 1: every session block shows the same chars once each -> refine all blocks jointly.
@@ -234,6 +252,77 @@ class Encoding:
         return S
 
 
+class Whitened:
+    """Anscombe-transformed window counts, noise-whitened cosine to class templates.
+
+    Templates: empirical class means for seen candidates (session-specific half + pooled half when the
+    session is known), KRR prediction from the glyph latent for unseen candidates. Each block is
+    centred on its own mean, which absorbs day-to-day offsets.
+    """
+
+    def __init__(self, glyphs, lam=1.0, shrink=0.2, emp_w=0.25):
+        self.enc = Encoding(glyphs, lam=lam)
+        self.shrink, self.emp_w = shrink, emp_w
+
+    @staticmethod
+    def _ans(X):
+        return 2 * np.sqrt(window_counts(X) + 0.375)
+
+    def fit(self, X, y, sess):
+        A = self._ans(X)
+        classes = np.unique(y)
+        col = np.searchsorted(classes, y)
+        self.enc.setup_kernel(classes)
+        self.tmpl, resid = {}, []
+        for s in np.unique(sess):
+            m = sess == s
+            As = A[m] - A[m].mean(0)
+            t = np.zeros((len(classes), A.shape[1]))
+            np.add.at(t, col[m], As)
+            t /= np.maximum(np.bincount(col[m], minlength=len(classes)), 1)[:, None]
+            self.tmpl[s] = t
+            resid.append(As - t[col[m]])
+        self.pool = np.mean(list(self.tmpl.values()), 0)
+        R = np.concatenate(resid)
+        C = np.cov(R, rowvar=False)
+        C = (1 - self.shrink) * C + self.shrink * np.diag(np.diag(C))
+        # whitening matrix W with W.T @ W = inv(C)
+        vals, vecs = np.linalg.eigh(C)
+        self.W = (vecs / np.sqrt(np.maximum(vals, 1e-6))).T
+
+    def score(self, X, sess, cand):
+        A = self._ans(X)
+        classes = self.enc.classes
+        pos = np.searchsorted(classes, cand)
+        seen = (pos < len(classes)) & (classes[np.minimum(pos, len(classes) - 1)] == cand)
+        S = np.empty((len(X), len(cand)))
+        for s in np.unique(sess):
+            m = sess == s
+            key = s.split(":")[-1]
+            src = 0.5 * self.tmpl[key] + 0.5 * self.pool if key in self.tmpl else self.pool
+            T = self.enc.krr_predict(src, cand)        # glyph-latent smoothed templates (all candidates)
+            T[seen] = (1 - self.emp_w) * T[seen] + self.emp_w * src[pos[seen]]
+            x = (A[m] - A[m].mean(0)) @ self.W.T
+            t = T @ self.W.T
+            S[m] = _cosine(x, t)
+        return S
+
+
+class Blend:
+    """Weighted sum of row-z-scored scores of several decoders."""
+
+    def __init__(self, glyphs, w_enc=1.0, w_wht=1.0):
+        self.parts = [(Encoding(glyphs), w_enc), (Whitened(glyphs), w_wht)]
+
+    def fit(self, X, y, sess):
+        for m, _ in self.parts:
+            m.fit(X, y, sess)
+
+    def score(self, X, sess, cand):
+        z = lambda S: (S - S.mean(1, keepdims=True)) / np.maximum(S.std(1, keepdims=True), 1e-6)  # noqa: E731
+        return sum(w * z(m.score(X, sess, cand)) for m, w in self.parts)
+
+
 class Hybrid:
     """Prototype when every candidate was seen in training (tasks 2/3), ridge-latent otherwise (task 1)."""
 
@@ -249,4 +338,51 @@ class Hybrid:
         return (self.proto if all_seen else self.ridge).score(X, sess, cand)
 
 
-REGISTRY = {"ridge": RidgeLatent, "proto": Prototype, "hybrid": Hybrid, "enc": Encoding}
+class Best:
+    """Current best per task (val 2026-12-06): enc for seen candidates (tasks 2/3),
+    enc + whitened z-blend for unseen candidates (task 1: 52.7 vs 48.3 OCF)."""
+
+    def __init__(self, glyphs):
+        self.enc, self.wht = Encoding(glyphs), Whitened(glyphs)
+
+    def fit(self, X, y, sess):
+        self.enc.fit(X, y, sess)
+        self.wht.fit(X, y, sess)
+
+    def score(self, X, sess, cand):
+        S = self.enc.score(X, sess, cand)
+        if np.isin(cand, self.enc.classes).all():
+            return S
+        z = lambda A: (A - A.mean(1, keepdims=True)) / np.maximum(A.std(1, keepdims=True), 1e-6)  # noqa: E731
+        return z(S) + z(self.wht.score(X, sess, cand))
+
+
+class Mix:
+    """Weighted z-score blend of enc / wht / nn. Weights for seen candidates (tasks 2/3) and, with
+    the u_ prefix, for unseen candidates (task 1). Models with zero weight in both are not fitted."""
+
+    def __init__(self, glyphs, enc=1.0, wht=0.0, nn=1.0, u_enc=1.0, u_wht=1.0, u_nn=1.0):
+        self.w_seen = {"enc": enc, "wht": wht, "nn": nn}
+        self.w_unseen = {"enc": u_enc, "wht": u_wht, "nn": u_nn}
+        make = {"enc": lambda: Encoding(glyphs), "wht": lambda: Whitened(glyphs),
+                "nn": lambda: _contrastive(glyphs)}
+        self.models = {k: make[k]() for k in make if self.w_seen[k] or self.w_unseen[k]}
+
+    def fit(self, X, y, sess):
+        for m in self.models.values():
+            m.fit(X, y, sess)
+        self.classes = np.unique(y)
+
+    def score(self, X, sess, cand):
+        w = self.w_seen if np.isin(cand, self.classes).all() else self.w_unseen
+        z = lambda A: (A - A.mean(1, keepdims=True)) / np.maximum(A.std(1, keepdims=True), 1e-6)  # noqa: E731
+        return sum(w[k] * z(m.score(X, sess, cand)) for k, m in self.models.items() if w[k])
+
+
+def _contrastive(glyphs, **kw):
+    from sic.nnmodel import Contrastive     # lazy: torch import only when used
+    return Contrastive(glyphs, **kw)
+
+
+REGISTRY = {"ridge": RidgeLatent, "proto": Prototype, "hybrid": Hybrid, "enc": Encoding,
+            "wht": Whitened, "blend": Blend, "nn": _contrastive, "best": Best, "mix": Mix}
