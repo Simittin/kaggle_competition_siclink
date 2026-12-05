@@ -1,0 +1,37 @@
+# --- Competition data: must NOT be redistributed (Rules B4b) ---
+raw/
+*.npz
+*.zip
+# Official participant package code also counts as Competition Data -> copy it locally
+# from raw/unz/participant_package_en/participant_package_en/src
+src/
+
+# --- Generated artifacts, models, submissions ---
+artifacts/
+runs*/
+checkpoints/
+submission*/
+*.pt
+*.pth
+*.ckpt
+*.csv
+
+# --- External font (OFL, 17 MB) -> re-download into fonts/NotoSansSC-VF.ttf from
+# https://github.com/google/fonts/raw/main/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf (OFL.txt is kept) ---
+fonts/*.ttf
+fonts/*.otf
+
+# --- Environment / tooling ---
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.vscode/
+.idea/
+.claude/
+.env
+kaggle.json
+*.log
+.DS_Store
+Thumbs.db
